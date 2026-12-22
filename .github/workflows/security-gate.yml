@@ -1,0 +1,128 @@
+# Mallow Security Gate: Semgrep CE, Gitleaks and OSV-Scanner. No GHAS, CodeQL or SARIF.
+# Every scanner must succeed; the aggregate "Security Gate" check fails closed.
+name: Security Gate
+
+on:
+  pull_request:
+    branches: [claude/android-offline-ai-assistant-UCRt9, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sast:
+    name: Security / SAST (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Semgrep Community Edition
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --volume "$PWD:/src:ro" \
+            --workdir /src \
+            semgrep/semgrep:1.179.0-nonroot@sha256:7d92d5b5515a6df82c645124629d989f697400d1b05aaac22805cbc09cb4b391 \
+            semgrep scan \
+              --config p/ci \
+              --error \
+              --severity ERROR \
+              --metrics=off \
+              .
+
+  secrets:
+    name: Security / Secrets (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - name: Check out repository history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Gitleaks CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --location --silent --show-error \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" version
+
+      - name: Scan pull-request commit range
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/gitleaks" git --redact --verbose --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+
+      - name: Scan complete history of the checked-out branch
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/gitleaks" git --redact --verbose --log-opts="HEAD" .
+
+  dependencies:
+    name: Security / Dependencies (OSV)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run OSV-Scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --volume "$PWD:/src:ro" \
+            --workdir /src \
+            ghcr.io/google/osv-scanner@sha256:afd838850ac1a0fcc15ff4a041dc9ba11123c3f0d2666217a5f0fcf9222b55fa \
+            scan source --allow-no-lockfiles --recursive --verbosity=error .
+
+  gate:
+    name: Security Gate
+    if: always()
+    needs: [sast, secrets, dependencies]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed unless every scanner passed
+        shell: bash
+        env:
+          SAST_RESULT: ${{ needs.sast.result }}
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          DEPENDENCIES_RESULT: ${{ needs.dependencies.result }}
+        run: |
+          set -euo pipefail
+          printf 'Semgrep: %s\nGitleaks: %s\nOSV: %s\n' \
+            "$SAST_RESULT" "$SECRETS_RESULT" "$DEPENDENCIES_RESULT"
+          test "$SAST_RESULT" = success
+          test "$SECRETS_RESULT" = success
+          test "$DEPENDENCIES_RESULT" = success
